@@ -52,9 +52,27 @@ describe('useIdeTrustListener', () => {
   let trustChangeCallback: (isTrusted: boolean) => void;
   let statusChangeCallback: (state: IDEConnectionState) => void;
 
+  let deferredIdeClient: { resolve: (c: IdeClient) => void };
+
   beforeEach(async () => {
     vi.clearAllMocks();
-    mockIdeClient = await IdeClient.getInstance();
+
+    vi.mocked(IdeClient.getInstance).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferredIdeClient = { resolve };
+        }),
+    );
+
+    mockIdeClient = {
+      addTrustChangeListener: vi.fn(),
+      removeTrustChangeListener: vi.fn(),
+      addStatusChangeListener: vi.fn(),
+      removeStatusChangeListener: vi.fn(),
+      getConnectionStatus: vi.fn(() => ({
+        status: IDEConnectionStatus.Disconnected,
+      })),
+    } as unknown as IdeClient;
 
     mockSettings = {
       merged: {
@@ -84,11 +102,10 @@ describe('useIdeTrustListener', () => {
       hookResult = useIdeTrustListener();
       return null;
     }
-    const { rerender, unmount } = render(<TestComponent />);
+    const result = await render(<TestComponent />);
 
-    // Flush any pending async state updates from the hook's initialization
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      deferredIdeClient.resolve(mockIdeClient);
     });
 
     return {
@@ -98,10 +115,10 @@ describe('useIdeTrustListener', () => {
         },
       },
       rerender: async () => {
-        rerender(<TestComponent />);
+        result.rerender(<TestComponent />);
       },
       unmount: async () => {
-        unmount();
+        result.unmount();
       },
     };
   };
@@ -252,6 +269,78 @@ describe('useIdeTrustListener', () => {
     await rerender();
 
     expect(result.current.isIdeTrusted).toBe(true);
+    expect(result.current.needsRestart).toBe(false);
+    await unmount();
+  });
+
+  it('should set needsRestart when transitioning from undecided to IDE trusted', async () => {
+    vi.mocked(mockIdeClient.getConnectionStatus).mockReturnValue({
+      status: IDEConnectionStatus.Disconnected,
+    });
+    vi.mocked(ideContextStore.get).mockReturnValue(undefined);
+    vi.mocked(trustedFolders.isWorkspaceTrusted).mockReturnValue({
+      isTrusted: undefined,
+      source: undefined,
+    });
+
+    const { result, unmount } = await renderTrustListenerHook();
+
+    expect(result.current.isIdeTrusted).toBe(undefined);
+    expect(result.current.needsRestart).toBe(false);
+
+    await act(async () => {
+      vi.mocked(ideContextStore.get).mockReturnValue({
+        workspaceState: { isTrusted: true },
+      });
+      vi.mocked(trustedFolders.isWorkspaceTrusted).mockReturnValue({
+        isTrusted: true,
+        source: 'ide',
+      });
+      statusChangeCallback({ status: IDEConnectionStatus.Connected });
+    });
+
+    expect(result.current.isIdeTrusted).toBe(true);
+    expect(result.current.needsRestart).toBe(true);
+    expect(result.current.restartReason).toBe('CONNECTION_CHANGE');
+    await unmount();
+  });
+
+  it('should NOT set needsRestart when transitioning from undecided to local untrusted without an IDE trust value', async () => {
+    vi.mocked(mockIdeClient.getConnectionStatus).mockReturnValue({
+      status: IDEConnectionStatus.Disconnected,
+    });
+    vi.mocked(ideContextStore.get).mockReturnValue(undefined);
+    vi.mocked(trustedFolders.isWorkspaceTrusted).mockReturnValue({
+      isTrusted: undefined,
+      source: undefined,
+    });
+
+    const { result, rerender, unmount } = await renderTrustListenerHook();
+
+    expect(result.current.isIdeTrusted).toBe(undefined);
+    expect(result.current.needsRestart).toBe(false);
+
+    // Simulate user choosing "Don't trust" locally and a later settings change
+    // while no IDE trust value is present.
+    vi.mocked(trustedFolders.isWorkspaceTrusted).mockReturnValue({
+      isTrusted: false,
+      source: 'file',
+    });
+    vi.mocked(useSettings).mockReturnValue({
+      merged: {
+        security: {
+          folderTrust: {
+            enabled: true,
+          },
+        },
+      },
+    } as LoadedSettings);
+
+    await act(async () => {
+      await rerender();
+    });
+
+    expect(result.current.isIdeTrusted).toBe(undefined);
     expect(result.current.needsRestart).toBe(false);
     await unmount();
   });

@@ -12,18 +12,53 @@ import {
   type SafetyCheckerRule,
   InProcessCheckerType,
 } from './types.js';
-import { buildArgsPatterns, isSafeRegExp } from './utils.js';
+import {
+  buildArgsPatterns,
+  compileArgsPattern,
+  MAX_PROGRAM_SIZE,
+} from './utils.js';
+import {
+  isValidToolName,
+  ALL_BUILTIN_TOOL_NAMES,
+} from '../tools/tool-names.js';
+import { getToolSuggestion } from '../utils/tool-utils.js';
+import levenshtein from 'fast-levenshtein';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import toml from '@iarna/toml';
 import { z, type ZodError } from 'zod';
 import { isNodeError } from '../utils/errors.js';
+import { MCP_TOOL_PREFIX, formatMcpToolName } from '../tools/mcp-tool.js';
+
+/**
+ * Maximum Levenshtein distance to consider a name a likely typo of a built-in tool.
+ * Names further from all built-in tools are assumed to be intentional
+ * (e.g., dynamically registered agent tools) and are not warned about.
+ */
+const MAX_TYPO_DISTANCE = 3;
+
+/**
+ * Shown when a pattern does not compile. Patterns are compiled by a
+ * linear-time engine that uses RE2 syntax, so some constructs that a
+ * JavaScript `RegExp` accepts are rejected.
+ */
+const REGEX_SYNTAX_SUGGESTION =
+  'Check regex syntax for errors like unmatched brackets or invalid escape sequences. ' +
+  'Patterns use RE2 syntax: lookahead, lookbehind, and backreferences are not supported.';
+
+/**
+ * Shown when a pattern compiles to more instructions than the size limit
+ * allows. Repetition counts are the usual cause.
+ */
+const REGEX_SIZE_SUGGESTION =
+  'Use smaller repetition counts, such as {100} instead of {1000}, or split the rule into simpler patterns.';
 
 /**
  * Schema for a single policy rule in the TOML file (before transformation).
  */
 const PolicyRuleSchema = z.object({
-  toolName: z.union([z.string(), z.array(z.string())]).optional(),
+  toolName: z.union([z.string(), z.array(z.string())]),
+  subagent: z.string().optional(),
   mcpName: z.string().optional(),
   argsPattern: z.string().optional(),
   commandPrefix: z.union([z.string(), z.array(z.string())]).optional(),
@@ -46,21 +81,28 @@ const PolicyRuleSchema = z.object({
         'priority must be <= 999 to prevent tier overflow. Priorities >= 1000 would jump to the next tier.',
     }),
   modes: z.array(z.nativeEnum(ApprovalMode)).optional(),
-  allow_redirection: z.boolean().optional(),
-  deny_message: z.string().optional(),
+  interactive: z.boolean().optional(),
+  toolAnnotations: z.record(z.any()).optional(),
+  allowRedirection: z.boolean().optional(),
+  allow_redirection: z.boolean().optional(), // deprecated snake_case for backward compatibility
+  allowCommandSubstitution: z.boolean().optional(),
+  allow_command_substitution: z.boolean().optional(), // snake_case for compatibility
+  denyMessage: z.string().optional(),
+  deny_message: z.string().optional(), // deprecated snake_case for backward compatibility
 });
 
 /**
  * Schema for a single safety checker rule in the TOML file.
  */
 const SafetyCheckerRuleSchema = z.object({
-  toolName: z.union([z.string(), z.array(z.string())]).optional(),
+  toolName: z.union([z.string(), z.array(z.string())]),
   mcpName: z.string().optional(),
   argsPattern: z.string().optional(),
   commandPrefix: z.union([z.string(), z.array(z.string())]).optional(),
   commandRegex: z.string().optional(),
   priority: z.number().int().default(0),
   modes: z.array(z.nativeEnum(ApprovalMode)).optional(),
+  toolAnnotations: z.record(z.any()).optional(),
   checker: z.discriminatedUnion('type', [
     z.object({
       type: z.literal('in-process'),
@@ -98,7 +140,8 @@ export type PolicyFileErrorType =
   | 'toml_parse'
   | 'schema_validation'
   | 'rule_validation'
-  | 'regex_compilation';
+  | 'regex_compilation'
+  | 'tool_name_warning';
 
 /**
  * Detailed error information for policy file loading failures.
@@ -106,12 +149,13 @@ export type PolicyFileErrorType =
 export interface PolicyFileError {
   filePath: string;
   fileName: string;
-  tier: 'default' | 'user' | 'workspace' | 'admin';
+  tier: 'default' | 'extension' | 'user' | 'workspace' | 'admin';
   ruleIndex?: number;
   errorType: PolicyFileErrorType;
   message: string;
   details?: string;
   suggestion?: string;
+  severity?: 'error' | 'warning';
 }
 
 /**
@@ -171,11 +215,14 @@ export async function readPolicyFiles(
 /**
  * Converts a tier number to a human-readable tier name.
  */
-function getTierName(tier: number): 'default' | 'user' | 'workspace' | 'admin' {
+function getTierName(
+  tier: number,
+): 'default' | 'extension' | 'user' | 'workspace' | 'admin' {
   if (tier === 1) return 'default';
-  if (tier === 2) return 'workspace';
-  if (tier === 3) return 'user';
-  if (tier === 4) return 'admin';
+  if (tier === 2) return 'extension';
+  if (tier === 3) return 'workspace';
+  if (tier === 4) return 'user';
+  if (tier === 5) return 'admin';
   return 'default';
 }
 
@@ -234,6 +281,40 @@ function validateShellCommandSyntax(
   }
 
   return null;
+}
+
+/**
+ * Validates that a tool name is recognized.
+ * Returns a warning message if the tool name is a likely typo of a built-in
+ * tool name, or null if valid or not close to any built-in name.
+ */
+function validateToolName(name: string, ruleIndex: number): string | null {
+  if (name.includes('__')) {
+    return `Rule #${ruleIndex + 1}: The "__" syntax for MCP tools is strictly deprecated. Please use the 'mcpName = "..."' property or the 'mcp_server_tool' format instead.`;
+  }
+
+  // A name that looks like an MCP tool (e.g., "re__ad") could be a typo of a
+  // built-in tool ("read_file"). We should let such names fall through to the
+  // Levenshtein distance check below. Non-MCP-like names that are valid can
+  // be safely skipped.
+  if (isValidToolName(name, { allowWildcards: true })) {
+    return null;
+  }
+
+  // Only warn if the name is close to a built-in name (likely typo).
+  // Names that are very different from all built-in names are likely
+  // intentional (dynamic tools, agent tools, etc.).
+  const allNames = [...ALL_BUILTIN_TOOL_NAMES];
+  const minDistance = Math.min(
+    ...allNames.map((n) => levenshtein.get(name, n)),
+  );
+
+  if (minDistance > MAX_TYPO_DISTANCE) {
+    return null;
+  }
+
+  const suggestion = getToolSuggestion(name, allNames);
+  return `Rule #${ruleIndex + 1}: Unrecognized tool name "${name}".${suggestion}`;
 }
 
 /**
@@ -349,6 +430,49 @@ export async function loadPoliciesFromToml(
           }
         }
 
+        // Validate tool names in rules
+        for (let i = 0; i < tomlRules.length; i++) {
+          const rule = tomlRules[i];
+
+          const toolNamesRaw: string[] = Array.isArray(rule.toolName)
+            ? rule.toolName
+            : [rule.toolName];
+
+          if (toolNamesRaw.some((name) => name === '')) {
+            errors.push({
+              filePath,
+              fileName: file,
+              tier: tierName,
+              ruleIndex: i,
+              errorType: 'rule_validation',
+              message: 'Invalid policy rule: toolName cannot be empty string',
+              details: `Rule #${i + 1} contains an empty toolName string. Use "*" to match all tools.`,
+            });
+            continue;
+          }
+
+          // We no longer skip MCP-scoped rules because we need to specifically
+          // warn users if they use deprecated "__" syntax for MCP tool names
+
+          const toolNames: string[] = toolNamesRaw;
+
+          for (const name of toolNames) {
+            const warning = validateToolName(name, i);
+            if (warning) {
+              errors.push({
+                filePath,
+                fileName: file,
+                tier: tierName,
+                ruleIndex: i,
+                errorType: 'tool_name_warning',
+                message: 'Unrecognized tool name',
+                details: warning,
+                severity: 'warning',
+              });
+            }
+          }
+        }
+
         // Transform rules
         const parsedRules: PolicyRule[] = (validationResult.data.rule ?? [])
           .flatMap((rule) => {
@@ -360,55 +484,79 @@ export async function loadPoliciesFromToml(
 
             // For each argsPattern, expand toolName arrays
             return argsPatterns.flatMap((argsPattern) => {
-              const toolNames: Array<string | undefined> = rule.toolName
-                ? Array.isArray(rule.toolName)
-                  ? rule.toolName
-                  : [rule.toolName]
-                : [undefined];
+              const toolNames: string[] = Array.isArray(rule.toolName)
+                ? rule.toolName
+                : [rule.toolName];
 
               // Create a policy rule for each tool name
               return toolNames.map((toolName) => {
-                // Transform mcpName field to composite toolName format
-                let effectiveToolName: string | undefined;
-                if (rule.mcpName && toolName) {
-                  effectiveToolName = `${rule.mcpName}__${toolName}`;
-                } else if (rule.mcpName) {
-                  effectiveToolName = `${rule.mcpName}__*`;
-                } else {
-                  effectiveToolName = toolName;
+                let effectiveToolName: string = toolName;
+                const mcpName = rule.mcpName;
+
+                if (mcpName) {
+                  // TODO(mcp): Decouple mcpName rules from FQN string parsing
+                  // to support underscores in server aliases natively. Leaving
+                  // mcpName and toolName separate here and relying on metadata
+                  // during policy evaluation will avoid underscore splitting bugs.
+                  // See: https://github.com/google-gemini/gemini-cli/issues/21727
+                  effectiveToolName = formatMcpToolName(
+                    mcpName,
+                    effectiveToolName,
+                  );
                 }
 
                 const policyRule: PolicyRule = {
                   toolName: effectiveToolName,
+                  subagent: rule.subagent,
+                  mcpName: rule.mcpName,
                   decision: rule.decision,
                   priority: transformPriority(rule.priority, tier),
                   modes: rule.modes,
-                  allowRedirection: rule.allow_redirection,
+                  interactive: rule.interactive,
+                  toolAnnotations: rule.toolAnnotations,
+                  allowRedirection:
+                    rule.allowRedirection ?? rule.allow_redirection,
+                  allowCommandSubstitution:
+                    rule.allowCommandSubstitution ??
+                    rule.allow_command_substitution,
                   source: `${tierName.charAt(0).toUpperCase() + tierName.slice(1)}: ${file}`,
-                  denyMessage: rule.deny_message,
+                  denyMessage: rule.denyMessage ?? rule.deny_message,
                 };
 
-                // Compile regex pattern
+                // Compile with the linear-time engine. A policy pattern is
+                // never turned into a native RegExp.
                 if (argsPattern) {
-                  try {
-                    new RegExp(argsPattern);
-                  } catch (e) {
-                    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-                    const error = e as Error;
+                  const compiled = compileArgsPattern(
+                    argsPattern,
+                    rule.commandRegex ?? argsPattern,
+                  );
+                  if (!compiled.ok && compiled.reason === 'invalid') {
                     errors.push({
                       filePath,
                       fileName: file,
                       tier: tierName,
                       errorType: 'regex_compilation',
                       message: 'Invalid regex pattern',
-                      details: `Pattern: ${argsPattern}\nError: ${error.message}`,
-                      suggestion:
-                        'Check regex syntax for errors like unmatched brackets or invalid escape sequences',
+                      details: `Pattern: ${argsPattern}\nError: ${compiled.error}`,
+                      suggestion: REGEX_SYNTAX_SUGGESTION,
                     });
                     return null;
                   }
 
-                  if (!isSafeRegExp(argsPattern)) {
+                  if (!compiled.ok && compiled.reason === 'too_large') {
+                    errors.push({
+                      filePath,
+                      fileName: file,
+                      tier: tierName,
+                      errorType: 'regex_compilation',
+                      message: 'Regex pattern exceeds the size limit',
+                      details: `Pattern: ${argsPattern}\nCompiled size: ${compiled.programSize} (limit: ${MAX_PROGRAM_SIZE})`,
+                      suggestion: REGEX_SIZE_SUGGESTION,
+                    });
+                    return null;
+                  }
+
+                  if (!compiled.ok) {
                     errors.push({
                       filePath,
                       fileName: file,
@@ -422,7 +570,7 @@ export async function loadPoliciesFromToml(
                     return null;
                   }
 
-                  policyRule.argsPattern = new RegExp(argsPattern);
+                  policyRule.argsPattern = compiled.regex;
                 }
 
                 return policyRule;
@@ -432,6 +580,50 @@ export async function loadPoliciesFromToml(
           .filter((rule): rule is PolicyRule => rule !== null);
 
         rules.push(...parsedRules);
+
+        // Validate tool names in safety checker rules
+        const tomlCheckerRules = validationResult.data.safety_checker ?? [];
+        for (let i = 0; i < tomlCheckerRules.length; i++) {
+          const checker = tomlCheckerRules[i];
+
+          const checkerToolNamesRaw: string[] = Array.isArray(checker.toolName)
+            ? checker.toolName
+            : [checker.toolName];
+
+          if (checkerToolNamesRaw.some((name) => name === '')) {
+            errors.push({
+              filePath,
+              fileName: file,
+              tier: tierName,
+              ruleIndex: i,
+              errorType: 'rule_validation',
+              message:
+                'Invalid safety checker rule: toolName cannot be empty string',
+              details: `Checker #${i + 1} contains an empty toolName string. Use "*" to match all tools.`,
+            });
+            continue;
+          }
+
+          if (checker.mcpName) continue;
+
+          const checkerToolNames: string[] = checkerToolNamesRaw;
+
+          for (const name of checkerToolNames) {
+            const warning = validateToolName(name, i);
+            if (warning) {
+              errors.push({
+                filePath,
+                fileName: file,
+                tier: tierName,
+                ruleIndex: i,
+                errorType: 'tool_name_warning',
+                message: 'Unrecognized tool name in safety checker',
+                details: warning,
+                severity: 'warning',
+              });
+            }
+          }
+        }
 
         // Transform checkers
         const parsedCheckers: SafetyCheckerRule[] = (
@@ -445,49 +637,64 @@ export async function loadPoliciesFromToml(
             );
 
             return argsPatterns.flatMap((argsPattern) => {
-              const toolNames: Array<string | undefined> = checker.toolName
-                ? Array.isArray(checker.toolName)
-                  ? checker.toolName
-                  : [checker.toolName]
-                : [undefined];
+              const toolNames: string[] = Array.isArray(checker.toolName)
+                ? checker.toolName
+                : [checker.toolName];
 
               return toolNames.map((toolName) => {
-                let effectiveToolName: string | undefined;
-                if (checker.mcpName && toolName) {
-                  effectiveToolName = `${checker.mcpName}__${toolName}`;
+                let effectiveToolName: string;
+                if (checker.mcpName && toolName !== '*') {
+                  effectiveToolName = `${MCP_TOOL_PREFIX}${checker.mcpName}_${toolName}`;
                 } else if (checker.mcpName) {
-                  effectiveToolName = `${checker.mcpName}__*`;
+                  effectiveToolName = `${MCP_TOOL_PREFIX}${checker.mcpName}_*`;
                 } else {
                   effectiveToolName = toolName;
                 }
 
                 const safetyCheckerRule: SafetyCheckerRule = {
                   toolName: effectiveToolName,
+                  mcpName: checker.mcpName,
                   priority: transformPriority(checker.priority, tier),
                   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
                   checker: checker.checker as SafetyCheckerConfig,
                   modes: checker.modes,
+                  toolAnnotations: checker.toolAnnotations,
                   source: `${tierName.charAt(0).toUpperCase() + tierName.slice(1)}: ${file}`,
                 };
 
                 if (argsPattern) {
-                  try {
-                    new RegExp(argsPattern);
-                  } catch (e) {
-                    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-                    const error = e as Error;
+                  const compiled = compileArgsPattern(
+                    argsPattern,
+                    checker.commandRegex ?? argsPattern,
+                  );
+                  if (!compiled.ok && compiled.reason === 'invalid') {
                     errors.push({
                       filePath,
                       fileName: file,
                       tier: tierName,
                       errorType: 'regex_compilation',
                       message: 'Invalid regex pattern in safety checker',
-                      details: `Pattern: ${argsPattern}\nError: ${error.message}`,
+                      details: `Pattern: ${argsPattern}\nError: ${compiled.error}`,
+                      suggestion: REGEX_SYNTAX_SUGGESTION,
                     });
                     return null;
                   }
 
-                  if (!isSafeRegExp(argsPattern)) {
+                  if (!compiled.ok && compiled.reason === 'too_large') {
+                    errors.push({
+                      filePath,
+                      fileName: file,
+                      tier: tierName,
+                      errorType: 'regex_compilation',
+                      message:
+                        'Regex pattern in safety checker exceeds the size limit',
+                      details: `Pattern: ${argsPattern}\nCompiled size: ${compiled.programSize} (limit: ${MAX_PROGRAM_SIZE})`,
+                      suggestion: REGEX_SIZE_SUGGESTION,
+                    });
+                    return null;
+                  }
+
+                  if (!compiled.ok) {
                     errors.push({
                       filePath,
                       fileName: file,
@@ -500,7 +707,7 @@ export async function loadPoliciesFromToml(
                     return null;
                   }
 
-                  safetyCheckerRule.argsPattern = new RegExp(argsPattern);
+                  safetyCheckerRule.argsPattern = compiled.regex;
                 }
 
                 return safetyCheckerRule;
@@ -527,4 +734,68 @@ export async function loadPoliciesFromToml(
   }
 
   return { rules, checkers, errors };
+}
+
+/**
+ * Validates MCP tool names in policy rules against actually discovered MCP tools.
+ * Called after an MCP server connects and its tools are discovered.
+ *
+ * For each policy rule that references the given MCP server, checks if the
+ * tool name matches any discovered tool. Emits warnings for likely typos
+ * using Levenshtein distance.
+ *
+ * @param serverName The MCP server name (e.g., "google-workspace")
+ * @param discoveredToolNames The tool names discovered from this server (simple names, not fully qualified)
+ * @param policyRules The current set of policy rules to validate against
+ * @returns Array of warning messages for unrecognized MCP tool names
+ */
+export function validateMcpPolicyToolNames(
+  serverName: string,
+  discoveredToolNames: string[],
+  policyRules: ReadonlyArray<{
+    toolName: string;
+    mcpName?: string;
+    source?: string;
+  }>,
+): string[] {
+  const prefix = `${MCP_TOOL_PREFIX}${serverName}_`;
+  const warnings: string[] = [];
+
+  for (const rule of policyRules) {
+    if (!rule.toolName) continue;
+
+    let toolPart: string | undefined;
+
+    // The toolName is typically transformed into an FQN if mcpName was used.
+    if (rule.mcpName === serverName && rule.toolName.startsWith(prefix)) {
+      toolPart = rule.toolName.slice(prefix.length);
+    } else if (rule.toolName.startsWith(prefix)) {
+      toolPart = rule.toolName.slice(prefix.length);
+    } else {
+      continue;
+    }
+
+    // Skip wildcards
+    if (toolPart === '*') continue;
+
+    // Check if the tool exists
+    if (discoveredToolNames.includes(toolPart)) continue;
+
+    // Tool not found — check if it's a likely typo
+    if (discoveredToolNames.length === 0) continue;
+
+    const minDistance = Math.min(
+      ...discoveredToolNames.map((n) => levenshtein.get(toolPart ?? '', n)),
+    );
+
+    if (minDistance > MAX_TYPO_DISTANCE) continue;
+
+    const suggestion = getToolSuggestion(toolPart, discoveredToolNames);
+    const source = rule.source ? ` (from ${rule.source})` : '';
+    warnings.push(
+      `Unrecognized MCP tool "${toolPart}" for server "${serverName}"${source}.${suggestion}`,
+    );
+  }
+
+  return warnings;
 }

@@ -5,20 +5,19 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { CaGenerateContentResponse } from './converter.js';
 import {
   toGenerateContentRequest,
   fromGenerateContentResponse,
+  fromGenerateContentResponseUsage,
   toContents,
+  type CaGenerateContentResponse,
 } from './converter.js';
-import type {
-  ContentListUnion,
-  GenerateContentParameters,
-} from '@google/genai';
 import {
   GenerateContentResponse,
   FinishReason,
   BlockedReason,
+  type ContentListUnion,
+  type GenerateContentParameters,
   type Part,
 } from '@google/genai';
 
@@ -246,7 +245,7 @@ describe('converter', () => {
       };
       const genaiRes = fromGenerateContentResponse(codeAssistRes);
       expect(genaiRes).toBeInstanceOf(GenerateContentResponse);
-      expect(genaiRes.candidates).toEqual(codeAssistRes.response.candidates);
+      expect(genaiRes.candidates).toEqual(codeAssistRes.response!.candidates);
     });
 
     it('should handle prompt feedback and usage metadata', () => {
@@ -266,10 +265,10 @@ describe('converter', () => {
       };
       const genaiRes = fromGenerateContentResponse(codeAssistRes);
       expect(genaiRes.promptFeedback).toEqual(
-        codeAssistRes.response.promptFeedback,
+        codeAssistRes.response!.promptFeedback,
       );
       expect(genaiRes.usageMetadata).toEqual(
-        codeAssistRes.response.usageMetadata,
+        codeAssistRes.response!.usageMetadata,
       );
     });
 
@@ -296,7 +295,7 @@ describe('converter', () => {
       };
       const genaiRes = fromGenerateContentResponse(codeAssistRes);
       expect(genaiRes.automaticFunctionCallingHistory).toEqual(
-        codeAssistRes.response.automaticFunctionCallingHistory,
+        codeAssistRes.response!.automaticFunctionCallingHistory,
       );
     });
 
@@ -340,6 +339,28 @@ describe('converter', () => {
       const genaiRes = fromGenerateContentResponse(invalidRes);
       expect(genaiRes.responseId).toEqual('some-trace-id');
       expect(genaiRes.candidates).toEqual([]);
+    });
+
+    it('should preserve extended token fields and compute totalTokenCount in fromGenerateContentResponseUsage', () => {
+      expect(fromGenerateContentResponseUsage(undefined)).toBeUndefined();
+
+      expect(
+        fromGenerateContentResponseUsage({
+          promptTokenCount: 400,
+          candidatesTokenCount: 300,
+          thoughtsTokenCount: 700,
+          toolUsePromptTokenCount: 100,
+          cachedContentTokenCount: 50,
+          totalTokenCount: 700,
+        }),
+      ).toEqual({
+        promptTokenCount: 400,
+        candidatesTokenCount: 300,
+        thoughtsTokenCount: 700,
+        toolUsePromptTokenCount: 100,
+        cachedContentTokenCount: 50,
+        totalTokenCount: 1500,
+      });
     });
   });
 

@@ -13,6 +13,7 @@ import type {
   RoutingDecision,
   RoutingStrategy,
 } from '../routingStrategy.js';
+import type { LocalLiteRtLmClient } from '../../core/localLiteRtLmClient.js';
 
 export class FallbackStrategy implements RoutingStrategy {
   readonly name = 'fallback';
@@ -21,9 +22,18 @@ export class FallbackStrategy implements RoutingStrategy {
     context: RoutingContext,
     config: Config,
     _baseLlmClient: BaseLlmClient,
+    _localLiteRtLmClient: LocalLiteRtLmClient,
   ): Promise<RoutingDecision | null> {
     const requestedModel = context.requestedModel ?? config.getModel();
-    const resolvedModel = resolveModel(requestedModel);
+    const resolvedModel = resolveModel(
+      requestedModel,
+      config.getGemini31LaunchedSync?.() ?? false,
+      config.getUseCustomToolModelSync?.() ?? false,
+      config.getHasAccessToPreviewModel?.() ?? true,
+      config,
+      config.hasLatestFlashGAAccess?.() ?? false,
+      config.hasLatestFlashLiteGAAccess?.() ?? false,
+    );
     const service = config.getModelAvailabilityService();
     const snapshot = service.snapshot(resolvedModel);
 
@@ -35,7 +45,8 @@ export class FallbackStrategy implements RoutingStrategy {
 
     if (
       selection?.selectedModel &&
-      selection.selectedModel !== requestedModel
+      selection.selectedModel !== requestedModel &&
+      selection.selectedModel !== resolvedModel
     ) {
       return {
         model: selection.selectedModel,

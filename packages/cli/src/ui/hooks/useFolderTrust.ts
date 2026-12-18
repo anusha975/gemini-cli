@@ -14,7 +14,13 @@ import {
 } from '../../config/trustedFolders.js';
 import * as process from 'node:process';
 import { type HistoryItemWithoutId, MessageType } from '../types.js';
-import { coreEvents, ExitCodes, isHeadlessMode } from '@google/gemini-cli-core';
+import {
+  coreEvents,
+  ExitCodes,
+  isHeadlessMode,
+  FolderTrustDiscoveryService,
+  type FolderDiscoveryResults,
+} from '@google/gemini-cli-core';
 import { runExitCleanup } from '../../utils/cleanup.js';
 
 export const useFolderTrust = (
@@ -24,18 +30,45 @@ export const useFolderTrust = (
 ) => {
   const [isTrusted, setIsTrusted] = useState<boolean | undefined>(undefined);
   const [isFolderTrustDialogOpen, setIsFolderTrustDialogOpen] = useState(false);
+  const [discoveryResults, setDiscoveryResults] =
+    useState<FolderDiscoveryResults | null>(null);
   const [isRestarting, setIsRestarting] = useState(false);
   const startupMessageSent = useRef(false);
+
+  const onTrustChangeRef = useRef(onTrustChange);
+  const addItemRef = useRef(addItem);
+  const settingsRef = useRef(settings);
+
+  useEffect(() => {
+    onTrustChangeRef.current = onTrustChange;
+    addItemRef.current = addItem;
+    settingsRef.current = settings;
+  }, [onTrustChange, addItem, settings]);
 
   const folderTrust = settings.merged.security.folderTrust.enabled ?? true;
 
   useEffect(() => {
     let isMounted = true;
-    const { isTrusted: trusted } = isWorkspaceTrusted(settings.merged);
+    const { isTrusted: trusted } = isWorkspaceTrusted(
+      settingsRef.current.merged,
+    );
+
+    if (trusted === undefined || trusted === false) {
+      void FolderTrustDiscoveryService.discover(process.cwd())
+        .then((results) => {
+          if (isMounted) {
+            setDiscoveryResults(results);
+          }
+        })
+        .catch(() => {
+          // Silently ignore discovery errors as they are handled within the service
+          // and reported via results.discoveryErrors if successful.
+        });
+    }
 
     const showUntrustedMessage = () => {
       if (trusted === false && !startupMessageSent.current) {
-        addItem(
+        addItemRef.current(
           {
             type: MessageType.INFO,
             text: 'This folder is untrusted, project settings, hooks, MCPs, and GEMINI.md files will not be applied for this folder.\nUse the `/permissions` command to change the trust level.',
@@ -46,24 +79,17 @@ export const useFolderTrust = (
       }
     };
 
-    if (isHeadlessMode()) {
-      if (isMounted) {
-        setIsTrusted(trusted);
-        setIsFolderTrustDialogOpen(false);
-        onTrustChange(true);
-        showUntrustedMessage();
-      }
-    } else if (isMounted) {
+    if (isMounted) {
       setIsTrusted(trusted);
-      setIsFolderTrustDialogOpen(trusted === undefined);
-      onTrustChange(trusted);
+      setIsFolderTrustDialogOpen(!isHeadlessMode() && trusted === undefined);
+      onTrustChangeRef.current(trusted);
       showUntrustedMessage();
     }
 
     return () => {
       isMounted = false;
     };
-  }, [folderTrust, onTrustChange, settings.merged, addItem]);
+  }, [folderTrust]);
 
   const handleFolderTrustSelect = useCallback(
     async (choice: FolderTrustChoice) => {
@@ -81,7 +107,7 @@ export const useFolderTrust = (
 
       try {
         await trustedFolders.setValue(cwd, trustLevel);
-      } catch (_e) {
+      } catch {
         coreEvents.emitFeedback(
           'error',
           'Failed to save trust settings. Exiting Gemini CLI.',
@@ -97,11 +123,9 @@ export const useFolderTrust = (
         trustLevel === TrustLevel.TRUST_FOLDER ||
         trustLevel === TrustLevel.TRUST_PARENT;
 
-      onTrustChange(currentIsTrusted);
+      onTrustChangeRef.current(currentIsTrusted);
       setIsTrusted(currentIsTrusted);
 
-      // logic: we restart if the trust state *effectively* changes from the previous state.
-      // previous state was `isTrusted`. If undefined, we assume false (untrusted).
       const wasTrusted = isTrusted ?? false;
 
       if (wasTrusted !== currentIsTrusted) {
@@ -111,12 +135,13 @@ export const useFolderTrust = (
         setIsFolderTrustDialogOpen(false);
       }
     },
-    [onTrustChange, isTrusted],
+    [isTrusted],
   );
 
   return {
     isTrusted,
     isFolderTrustDialogOpen,
+    discoveryResults,
     handleFolderTrustSelect,
     isRestarting,
   };

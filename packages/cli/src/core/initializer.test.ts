@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { initializeApp } from './initializer.js';
+import { IDE_INITIAL_CONNECT_TIMEOUT_MS } from './ideTrust.js';
 import {
   IdeClient,
+  IDEConnectionStatus,
   logIdeConnection,
   logCliConfiguration,
   type Config,
@@ -48,10 +50,13 @@ describe('initializer', () => {
   let mockSettings: LoadedSettings;
   let mockIdeClient: {
     connect: ReturnType<typeof vi.fn>;
+    getConnectionStatus?: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv('GEMINI_CLI_TRUST_WORKSPACE', '');
+    vi.stubEnv('GEMINI_RESTRICTED_MODE', '');
     mockConfig = {
       getToolRegistry: vi.fn(),
       getIdeMode: vi.fn().mockReturnValue(false),
@@ -72,8 +77,16 @@ describe('initializer', () => {
     vi.mocked(IdeClient.getInstance).mockResolvedValue(
       mockIdeClient as unknown as IdeClient,
     );
-    vi.mocked(performInitialAuth).mockResolvedValue(null);
+    vi.mocked(performInitialAuth).mockResolvedValue({
+      authError: null,
+      accountSuspensionInfo: null,
+    });
     vi.mocked(validateTheme).mockReturnValue(null);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
   });
 
   it('should initialize correctly in non-IDE mode', async () => {
@@ -84,6 +97,7 @@ describe('initializer', () => {
 
     expect(result).toEqual({
       authError: null,
+      accountSuspensionInfo: null,
       themeError: null,
       shouldOpenAuthDialog: false,
       geminiMdFileCount: 5,
@@ -101,8 +115,12 @@ describe('initializer', () => {
       mockSettings,
     );
 
+    // Wait for the background promise to resolve
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
     expect(result).toEqual({
       authError: null,
+      accountSuspensionInfo: null,
       themeError: null,
       shouldOpenAuthDialog: false,
       geminiMdFileCount: 5,
@@ -115,8 +133,120 @@ describe('initializer', () => {
     );
   });
 
+  it('should await IDE connection with context timeout when folder trust is enabled', async () => {
+    mockConfig.getIdeMode.mockReturnValue(true);
+    let resolveConnect!: () => void;
+    let connectResolved = false;
+    mockIdeClient.connect.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConnect = () => {
+            connectResolved = true;
+            resolve();
+          };
+        }),
+    );
+
+    let initDone = false;
+    const initPromise = initializeApp(
+      mockConfig as unknown as Config,
+      mockSettings,
+    ).then((res) => {
+      initDone = true;
+      return res;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(initDone).toBe(false);
+    expect(mockIdeClient.connect).toHaveBeenCalledWith({
+      waitForInitialContextTimeoutMs: IDE_INITIAL_CONNECT_TIMEOUT_MS,
+    });
+
+    resolveConnect();
+    await initPromise;
+    expect(connectResolved).toBe(true);
+    expect(initDone).toBe(true);
+  });
+
+  it('should not block startup in IDE mode when folder trust is disabled', async () => {
+    mockConfig.getIdeMode.mockReturnValue(true);
+    mockSettings = {
+      merged: {
+        security: {
+          auth: { selectedType: 'oauth' },
+          folderTrust: { enabled: false },
+        },
+      },
+    } as unknown as LoadedSettings;
+    mockIdeClient.connect.mockImplementation(() => new Promise<void>(() => {}));
+
+    const result = await initializeApp(
+      mockConfig as unknown as Config,
+      mockSettings,
+    );
+
+    expect(result.authError).toBeNull();
+    expect(mockIdeClient.connect).toHaveBeenCalledWith(undefined);
+  });
+
+  it('should skip reconnecting when IdeClient is already connected', async () => {
+    mockConfig.getIdeMode.mockReturnValue(true);
+    mockIdeClient.getConnectionStatus = vi.fn().mockReturnValue({
+      status: IDEConnectionStatus.Connected,
+    });
+
+    await initializeApp(mockConfig as unknown as Config, mockSettings);
+
+    expect(mockIdeClient.connect).not.toHaveBeenCalled();
+    expect(logIdeConnection).toHaveBeenCalledWith(
+      mockConfig as unknown as Config,
+      expect.any(Object),
+    );
+  });
+
+  it('should not block a second time when IdeClient is already connecting', async () => {
+    mockConfig.getIdeMode.mockReturnValue(true);
+    mockIdeClient.getConnectionStatus = vi.fn().mockReturnValue({
+      status: IDEConnectionStatus.Connecting,
+    });
+    mockIdeClient.connect.mockImplementation(() => new Promise<void>(() => {}));
+
+    const result = await initializeApp(
+      mockConfig as unknown as Config,
+      mockSettings,
+    );
+
+    expect(result.authError).toBeNull();
+    expect(mockIdeClient.connect).toHaveBeenCalledTimes(1);
+    expect(logIdeConnection).not.toHaveBeenCalled();
+  });
+
+  it('should stop waiting after IDE_INITIAL_CONNECT_TIMEOUT_MS if IDE connection hangs', async () => {
+    vi.useFakeTimers();
+    mockConfig.getIdeMode.mockReturnValue(true);
+    mockIdeClient.connect.mockImplementation(() => new Promise<void>(() => {}));
+
+    let initDone = false;
+    const initPromise = initializeApp(
+      mockConfig as unknown as Config,
+      mockSettings,
+    ).then(() => {
+      initDone = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(IDE_INITIAL_CONNECT_TIMEOUT_MS - 1);
+    expect(initDone).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await initPromise;
+    expect(initDone).toBe(true);
+  });
+
   it('should handle auth error', async () => {
-    vi.mocked(performInitialAuth).mockResolvedValue('Auth failed');
+    vi.mocked(performInitialAuth).mockResolvedValue({
+      authError: 'Auth failed',
+      accountSuspensionInfo: null,
+    });
     const result = await initializeApp(
       mockConfig as unknown as Config,
       mockSettings,

@@ -7,8 +7,8 @@
 import express from 'express';
 
 import type { AgentCard, Message } from '@a2a-js/sdk';
-import type { TaskStore } from '@a2a-js/sdk/server';
 import {
+  type TaskStore,
   DefaultRequestHandler,
   InMemoryTaskStore,
   DefaultExecutionEventBus,
@@ -21,13 +21,25 @@ import type { AgentSettings } from '../types.js';
 import { GCSTaskStore, NoOpTaskStore } from '../persistence/gcs.js';
 import { CoderAgentExecutor } from '../agent/executor.js';
 import { requestStorage } from './requestStorage.js';
+import {
+  createAuthMiddleware,
+  createRateLimiter,
+  createUserBuilder,
+  requireLoopbackRequest,
+  resolveAuthSecret,
+} from './auth.js';
 import { loadConfig, loadEnvironment, setTargetDir } from '../config/config.js';
 import { loadSettings } from '../config/settings.js';
 import { loadExtensions } from '../config/extension.js';
 import { commandRegistry } from '../commands/command-registry.js';
-import { debugLogger, SimpleExtensionLoader } from '@google/gemini-cli-core';
+import {
+  debugLogger,
+  SimpleExtensionLoader,
+  GitService,
+  checkPathTrust,
+  isHeadlessMode,
+} from '@google/gemini-cli-core';
 import type { Command, CommandArgument } from '../commands/types.js';
-import { GitService } from '@google/gemini-cli-core';
 
 type CommandResponse = {
   name: string;
@@ -52,8 +64,13 @@ const coderAgentCard: AgentCard = {
     pushNotifications: false,
     stateTransitionHistory: true,
   },
-  securitySchemes: undefined,
-  security: undefined,
+  securitySchemes: {
+    bearerAuth: {
+      type: 'http',
+      scheme: 'bearer',
+    },
+  },
+  security: [{ bearerAuth: [] }],
   defaultInputModes: ['text'],
   defaultOutputModes: ['text'],
   skills: [
@@ -88,7 +105,8 @@ async function handleExecuteCommand(
   },
 ) {
   logger.info('[CoreAgent] Received /executeCommand request: ', req.body);
-  const { command, args } = req.body;
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+  const { command, args } = req.body ?? {};
   try {
     if (typeof command !== 'string') {
       return res.status(400).json({ error: 'Invalid "command" field.' });
@@ -151,15 +169,58 @@ async function handleExecuteCommand(
 
 export async function createApp() {
   try {
+    // The auth token is read once from the process environment, before any
+    // workspace configuration or .env file is loaded.
+    const authSecret = resolveAuthSecret();
+    if (!authSecret) {
+      logger.error(
+        '[CoreAgent] No authentication secret is configured, so every request will be rejected. Set GEMINI_IPC_SECRET or CODER_AGENT_AUTH_TOKEN and restart the server.',
+      );
+    }
+
     // Load the server configuration once on startup.
-    const workspaceRoot = setTargetDir(undefined);
-    loadEnvironment();
-    const settings = loadSettings(workspaceRoot);
-    const extensions = loadExtensions(workspaceRoot);
+    const workspaceRoot = await setTargetDir(undefined);
+
+    // Use a temporary settings load to check if folder trust is enabled.
+    // This is similar to how the CLI handles the initial trust check.
+    const initialSettings = loadSettings(workspaceRoot, false);
+    const { isTrusted } = checkPathTrust({
+      path: workspaceRoot,
+      isFolderTrustEnabled:
+        initialSettings.security?.folderTrust?.enabled ?? true,
+      isHeadless: isHeadlessMode(),
+    });
+
+    // Change the global working directory to the workspace root during startup
+    process.chdir(workspaceRoot);
+
+    // Load environment globally for the server startup
+    const globalEnv = await loadEnvironment(isTrusted ?? false, workspaceRoot);
+    // Only assign safe server-config variables to process.env to prevent credential leakage
+    const allowedServerKeys = [
+      'CODER_AGENT_PORT',
+      'CODER_AGENT_WORKSPACE_PATH',
+      'GCS_BUCKET_NAME',
+      'LOG_LEVEL',
+      'GOOGLE_APPLICATION_CREDENTIALS',
+      'GOOGLE_CLOUD_PROJECT',
+      'GOOGLE_CLOUD_PROJECT_ID',
+      'GEMINI_CLI_USE_COMPUTE_ADC',
+    ];
+    for (const key of allowedServerKeys) {
+      if (globalEnv[key] !== undefined) {
+        process.env[key] = globalEnv[key];
+      }
+    }
+
+    const settings = loadSettings(workspaceRoot, isTrusted ?? false);
+    const extensions = loadExtensions(workspaceRoot, isTrusted ?? false);
     const config = await loadConfig(
       settings,
       new SimpleExtensionLoader(extensions),
       'a2a-server',
+      isTrusted ?? false,
+      workspaceRoot,
     );
 
     let git: GitService | undefined;
@@ -196,22 +257,34 @@ export async function createApp() {
     );
 
     let expressApp = express();
+    // Header validation, rate limiting, and authentication run before the body
+    // is parsed and before every route, including the ones the A2A SDK
+    // registers below.
+    expressApp.use(requireLoopbackRequest);
+    expressApp.use(createRateLimiter(authSecret));
+    expressApp.use(createAuthMiddleware(authSecret));
     expressApp.use((req, res, next) => {
       requestStorage.run({ req }, next);
     });
-
-    const appBuilder = new A2AExpressApp(requestHandler);
-    expressApp = appBuilder.setupRoutes(expressApp, '');
     expressApp.use(express.json());
+
+    const appBuilder = new A2AExpressApp(
+      requestHandler,
+      createUserBuilder(authSecret),
+    );
+    expressApp = appBuilder.setupRoutes(expressApp, '');
 
     expressApp.post('/tasks', async (req, res) => {
       try {
         const taskId = uuidv4();
+        // createTask() validates workspacePath and ignores isTrusted: workspace
+        // trust is evaluated from server-side configuration.
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-        const agentSettings = req.body.agentSettings as
+        const agentSettings = req.body?.agentSettings as
           | AgentSettings
           | undefined;
-        const contextId = req.body.contextId || uuidv4();
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        const contextId = req.body?.contextId || uuidv4();
         const wrapper = await agentExecutor.createTask(
           taskId,
           contextId,
@@ -282,6 +355,7 @@ export async function createApp() {
           error:
             'Listing all task metadata is only supported when using InMemoryTaskStore.',
         });
+        return;
       }
       try {
         const wrappers = agentExecutor.getAllTasks();

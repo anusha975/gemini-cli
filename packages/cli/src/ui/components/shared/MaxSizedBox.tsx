@@ -9,6 +9,9 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Box, Text, ResizeObserver, type DOMElement } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import { useOverflowActions } from '../../contexts/OverflowContext.js';
+import { isNarrowWidth } from '../../utils/isNarrowWidth.js';
+import { Command } from '../../key/keyBindings.js';
+import { formatCommand } from '../../key/keybindingUtils.js';
 
 /**
  * Minimum height for the MaxSizedBox component.
@@ -17,12 +20,13 @@ import { useOverflowActions } from '../../contexts/OverflowContext.js';
  */
 export const MINIMUM_MAX_HEIGHT = 2;
 
-interface MaxSizedBoxProps {
+export interface MaxSizedBoxProps {
   children?: React.ReactNode;
   maxWidth?: number;
   maxHeight?: number;
   overflowDirection?: 'top' | 'bottom';
   additionalHiddenLinesCount?: number;
+  paddingX?: number;
 }
 
 /**
@@ -35,10 +39,19 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   maxHeight,
   overflowDirection = 'top',
   additionalHiddenLinesCount = 0,
+  paddingX = 0,
 }) => {
   const id = useId();
   const { addOverflowingId, removeOverflowingId } = useOverflowActions() || {};
   const observerRef = useRef<ResizeObserver | null>(null);
+
+  useEffect(
+    () => () => {
+      observerRef.current?.disconnect();
+    },
+    [],
+  );
+
   const [contentHeight, setContentHeight] = useState(0);
 
   const onRefChange = useCallback(
@@ -84,19 +97,31 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
 
   const totalHiddenLines = hiddenLinesCount + additionalHiddenLinesCount;
 
+  const isNarrow = maxWidth !== undefined && isNarrowWidth(maxWidth);
+  const showMoreKey = formatCommand(Command.SHOW_MORE_LINES);
+
   useEffect(() => {
     if (totalHiddenLines > 0) {
       addOverflowingId?.(id);
-    } else {
+    } else if (effectiveMaxHeight !== undefined) {
       removeOverflowingId?.(id);
     }
+  }, [
+    id,
+    totalHiddenLines,
+    effectiveMaxHeight,
+    addOverflowingId,
+    removeOverflowingId,
+  ]);
 
-    return () => {
+  useEffect(
+    () => () => {
       removeOverflowingId?.(id);
-    };
-  }, [id, totalHiddenLines, addOverflowingId, removeOverflowingId]);
+    },
+    [id, removeOverflowingId],
+  );
 
-  if (effectiveMaxHeight === undefined) {
+  if (effectiveMaxHeight === undefined && totalHiddenLines === 0) {
     return (
       <Box flexDirection="column" width={maxWidth}>
         {children}
@@ -115,10 +140,13 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
       flexShrink={0}
     >
       {totalHiddenLines > 0 && overflowDirection === 'top' && (
-        <Text color={theme.text.secondary} wrap="truncate">
-          ... first {totalHiddenLines} line{totalHiddenLines === 1 ? '' : 's'}{' '}
-          hidden ...
-        </Text>
+        <Box paddingX={paddingX}>
+          <Text color={theme.text.secondary} wrap="truncate">
+            {isNarrow
+              ? `... ${totalHiddenLines} hidden (${showMoreKey}) ...`
+              : `... first ${totalHiddenLines} line${totalHiddenLines === 1 ? '' : 's'} hidden (${showMoreKey} to show) ...`}
+          </Text>
+        </Box>
       )}
       <Box
         flexDirection="column"
@@ -136,10 +164,13 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
         </Box>
       </Box>
       {totalHiddenLines > 0 && overflowDirection === 'bottom' && (
-        <Text color={theme.text.secondary} wrap="truncate">
-          ... last {totalHiddenLines} line{totalHiddenLines === 1 ? '' : 's'}{' '}
-          hidden ...
-        </Text>
+        <Box paddingX={paddingX}>
+          <Text color={theme.text.secondary} wrap="truncate">
+            {isNarrow
+              ? `... ${totalHiddenLines} hidden (${showMoreKey}) ...`
+              : `... last ${totalHiddenLines} line${totalHiddenLines === 1 ? '' : 's'} hidden (${showMoreKey} to show) ...`}
+          </Text>
+        </Box>
       )}
     </Box>
   );

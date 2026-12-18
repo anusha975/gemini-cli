@@ -6,8 +6,7 @@
 
 import { GoogleAuth } from 'google-auth-library';
 import { GoogleCredentialProvider } from './google-auth-provider.js';
-import type { Mock } from 'vitest';
-import { vi, describe, beforeEach, it, expect } from 'vitest';
+import { vi, describe, beforeEach, it, expect, type Mock } from 'vitest';
 import type { MCPServerConfig } from '../config/config.js';
 
 vi.mock('google-auth-library');
@@ -77,6 +76,94 @@ describe('GoogleCredentialProvider', () => {
     } as MCPServerConfig;
     expect(() => new GoogleCredentialProvider(config)).toThrow(
       'Host "googleapis.com" is not an allowed host for Google Credential provider.',
+    );
+  });
+
+  it('should throw an error for non-HTTPS url on allowlisted hosts', () => {
+    const googleapisConfig = {
+      url: 'http://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(googleapisConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+
+    const luciConfig = {
+      url: 'http://sub.luci.app',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(luciConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+  });
+
+  it('should validate httpUrl protocol and host even when url is also configured', () => {
+    const httpUrlOnlyConfig = {
+      httpUrl: 'http://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(httpUrlOnlyConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+
+    const mixedProtocolConfig = {
+      url: 'https://test.googleapis.com',
+      httpUrl: 'http://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(mixedProtocolConfig)).toThrow(
+      'Protocol "http:" is not supported. Google Credential provider requires HTTPS.',
+    );
+
+    const mixedHostConfig = {
+      url: 'https://test.googleapis.com',
+      httpUrl: 'https://example.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(mixedHostConfig)).toThrow(
+      'Host "example.com" is not an allowed host for Google Credential provider.',
+    );
+
+    const validHttpUrlConfig = {
+      httpUrl: 'https://test.googleapis.com',
+      oauth: {
+        scopes: ['scope1', 'scope2'],
+      },
+    } as MCPServerConfig;
+    expect(
+      () => new GoogleCredentialProvider(validHttpUrlConfig),
+    ).not.toThrow();
+  });
+
+  it('should throw clear errors for whitespace-only or malformed URLs', () => {
+    const whitespaceConfig = {
+      url: '   ',
+      oauth: {
+        scopes: ['scope1'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(whitespaceConfig)).toThrow(
+      'URL must be provided in the config for Google Credentials provider',
+    );
+
+    const malformedConfig = {
+      url: 'not-a-valid-url',
+      oauth: {
+        scopes: ['scope1'],
+      },
+    } as MCPServerConfig;
+    expect(() => new GoogleCredentialProvider(malformedConfig)).toThrow(
+      'Invalid URL "not-a-valid-url" provided for Google Credential provider.',
     );
   });
 
@@ -178,6 +265,7 @@ describe('GoogleCredentialProvider', () => {
     it('should prioritize config headers over quota project ID', async () => {
       mockClient['quotaProjectId'] = 'quota-project-id';
       const configWithHeaders = {
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread
         ...validConfig,
         headers: {
           'X-Goog-User-Project': 'config-project-id',
@@ -194,6 +282,7 @@ describe('GoogleCredentialProvider', () => {
     it('should prioritize config headers over quota project ID (case-insensitive)', async () => {
       mockClient['quotaProjectId'] = 'quota-project-id';
       const configWithHeaders = {
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread
         ...validConfig,
         headers: {
           'x-goog-user-project': 'config-project-id',

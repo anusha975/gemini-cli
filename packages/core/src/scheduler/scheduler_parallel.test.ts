@@ -20,10 +20,17 @@ vi.mock('node:crypto', () => ({
   randomUUID: vi.fn(),
 }));
 
+const runInDevTraceSpan = vi.hoisted(() =>
+  vi.fn(async (opts, fn) => {
+    const metadata = { name: '', attributes: opts.attributes || {} };
+    return fn({
+      metadata,
+    });
+  }),
+);
+
 vi.mock('../telemetry/trace.js', () => ({
-  runInDevTraceSpan: vi.fn(async (_opts, fn) =>
-    fn({ metadata: { input: {}, output: {} } }),
-  ),
+  runInDevTraceSpan,
 }));
 vi.mock('../telemetry/loggers.js', () => ({
   logToolCall: vi.fn(),
@@ -62,15 +69,23 @@ import { ApprovalMode, PolicyDecision } from '../policy/types.js';
 import {
   type AnyDeclarativeTool,
   type AnyToolInvocation,
+  Kind,
 } from '../tools/tools.js';
-import type {
-  ToolCallRequestInfo,
-  CompletedToolCall,
-  SuccessfulToolCall,
-  Status,
-  ToolCall,
+import {
+  ROOT_SCHEDULER_ID,
+  type ToolCallRequestInfo,
+  type CompletedToolCall,
+  type SuccessfulToolCall,
+  type Status,
+  type ToolCall,
 } from './types.js';
-import { ROOT_SCHEDULER_ID } from './types.js';
+import {
+  UPDATE_TOPIC_TOOL_NAME,
+  WRITE_FILE_TOOL_NAME,
+  EDIT_TOOL_NAME,
+  EDIT_TOOL_NAMES,
+} from '../tools/tool-names.js';
+import { GeminiCliOperation } from '../telemetry/constants.js';
 import type { EditorType } from '../utils/editor.js';
 
 describe('Scheduler Parallel Execution', () => {
@@ -109,7 +124,25 @@ describe('Scheduler Parallel Execution', () => {
   const req3: ToolCallRequestInfo = {
     callId: 'call-3',
     name: 'write-tool',
-    args: { path: 'c.txt', content: 'hi' },
+    args: { path: 'c.txt', content: 'hi', wait_for_previous: true },
+    isClientInitiated: false,
+    prompt_id: 'p1',
+    schedulerId: ROOT_SCHEDULER_ID,
+  };
+
+  const agentReq1: ToolCallRequestInfo = {
+    callId: 'agent-1',
+    name: 'agent-tool-1',
+    args: { query: 'do thing 1' },
+    isClientInitiated: false,
+    prompt_id: 'p1',
+    schedulerId: ROOT_SCHEDULER_ID,
+  };
+
+  const agentReq2: ToolCallRequestInfo = {
+    callId: 'agent-2',
+    name: 'agent-tool-2',
+    args: { query: 'do thing 2' },
     isClientInitiated: false,
     prompt_id: 'p1',
     schedulerId: ROOT_SCHEDULER_ID,
@@ -117,16 +150,43 @@ describe('Scheduler Parallel Execution', () => {
 
   const readTool1 = {
     name: 'read-tool-1',
+    kind: Kind.Read,
     isReadOnly: true,
     build: vi.fn(),
   } as unknown as AnyDeclarativeTool;
   const readTool2 = {
     name: 'read-tool-2',
+    kind: Kind.Read,
     isReadOnly: true,
     build: vi.fn(),
   } as unknown as AnyDeclarativeTool;
   const writeTool = {
     name: 'write-tool',
+    kind: Kind.Execute,
+    isReadOnly: false,
+    build: vi.fn(),
+  } as unknown as AnyDeclarativeTool;
+  const editTool = {
+    name: EDIT_TOOL_NAME,
+    kind: Kind.Execute,
+    isReadOnly: false,
+    build: vi.fn(),
+  } as unknown as AnyDeclarativeTool;
+  const agentTool1 = {
+    name: 'agent-tool-1',
+    kind: Kind.Agent,
+    isReadOnly: false,
+    build: vi.fn(),
+  } as unknown as AnyDeclarativeTool;
+  const agentTool2 = {
+    name: 'agent-tool-2',
+    kind: Kind.Agent,
+    isReadOnly: false,
+    build: vi.fn(),
+  } as unknown as AnyDeclarativeTool;
+  const topicTool = {
+    name: UPDATE_TOPIC_TOOL_NAME,
+    kind: Kind.Other,
     isReadOnly: false,
     build: vi.fn(),
   } as unknown as AnyDeclarativeTool;
@@ -151,21 +211,42 @@ describe('Scheduler Parallel Execution', () => {
         if (name === 'read-tool-1') return readTool1;
         if (name === 'read-tool-2') return readTool2;
         if (name === 'write-tool') return writeTool;
+        if (name === 'agent-tool-1') return agentTool1;
+        if (name === 'agent-tool-2') return agentTool2;
+        if (name === UPDATE_TOPIC_TOOL_NAME) return topicTool;
+        if (name === WRITE_FILE_TOOL_NAME) return writeTool;
+        if (name === EDIT_TOOL_NAME) return editTool;
         return undefined;
       }),
       getAllToolNames: vi
         .fn()
-        .mockReturnValue(['read-tool-1', 'read-tool-2', 'write-tool']),
+        .mockReturnValue([
+          'read-tool-1',
+          'read-tool-2',
+          'write-tool',
+          'agent-tool-1',
+          'agent-tool-2',
+          UPDATE_TOPIC_TOOL_NAME,
+          WRITE_FILE_TOOL_NAME,
+          EDIT_TOOL_NAME,
+        ]),
     } as unknown as Mocked<ToolRegistry>;
 
     mockConfig = {
       getPolicyEngine: vi.fn().mockReturnValue(mockPolicyEngine),
+      toolRegistry: mockToolRegistry,
       getToolRegistry: vi.fn().mockReturnValue(mockToolRegistry),
+      getHookSystem: vi.fn().mockReturnValue(undefined),
       isInteractive: vi.fn().mockReturnValue(true),
       getEnableHooks: vi.fn().mockReturnValue(true),
       setApprovalMode: vi.fn(),
       getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
+      getTelemetryLogPromptsEnabled: vi.fn().mockReturnValue(false),
+      getTelemetryTracesEnabled: vi.fn().mockReturnValue(false),
+      getSessionId: vi.fn().mockReturnValue('test-session-id'),
     } as unknown as Mocked<Config>;
+
+    (mockConfig as unknown as { config: Config }).config = mockConfig as Config;
 
     mockMessageBus = {
       publish: vi.fn(),
@@ -255,7 +336,7 @@ describe('Scheduler Parallel Execution', () => {
     );
 
     scheduler = new Scheduler({
-      config: mockConfig,
+      context: mockConfig,
       messageBus: mockMessageBus,
       getPreferredEditor,
       schedulerId: 'root',
@@ -268,6 +349,18 @@ describe('Scheduler Parallel Execution', () => {
       mockInvocation as unknown as AnyToolInvocation,
     );
     vi.mocked(writeTool.build).mockReturnValue(
+      mockInvocation as unknown as AnyToolInvocation,
+    );
+    vi.mocked(editTool.build).mockReturnValue(
+      mockInvocation as unknown as AnyToolInvocation,
+    );
+    vi.mocked(agentTool1.build).mockReturnValue(
+      mockInvocation as unknown as AnyToolInvocation,
+    );
+    vi.mocked(agentTool2.build).mockReturnValue(
+      mockInvocation as unknown as AnyToolInvocation,
+    );
+    vi.mocked(topicTool.build).mockReturnValue(
       mockInvocation as unknown as AnyToolInvocation,
     );
   });
@@ -306,6 +399,21 @@ describe('Scheduler Parallel Execution', () => {
     );
 
     expect(executionLog).toContain('end-call-3');
+
+    expect(runInDevTraceSpan).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: GeminiCliOperation.ScheduleToolCalls,
+      }),
+      expect.any(Function),
+    );
+
+    const spanArgs = vi.mocked(runInDevTraceSpan).mock.calls[0];
+    const fn = spanArgs[1];
+    const metadata = { name: '', attributes: {} };
+    await fn({ metadata });
+    expect(metadata).toMatchObject({
+      input: [req1, req2, req3],
+    });
   });
 
   it('should execute non-read-only tools sequentially', async () => {
@@ -393,5 +501,265 @@ describe('Scheduler Parallel Execution', () => {
     // Must start after call-3 ends
     expect(executionLog.indexOf('start-call-4')).toBeGreaterThan(end3);
     expect(executionLog.indexOf('start-call-5')).toBeGreaterThan(end3);
+  });
+
+  it('should execute [Agent, Agent, Sequential, Parallelizable] in three waves', async () => {
+    const executionLog: string[] = [];
+
+    mockExecutor.execute.mockImplementation(async ({ call }) => {
+      const id = call.request.callId;
+      executionLog.push(`start-${id}`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      executionLog.push(`end-${id}`);
+      return {
+        status: 'success',
+        response: { callId: id, responseParts: [] },
+      } as unknown as SuccessfulToolCall;
+    });
+
+    // Schedule: agentReq1 (Parallel), agentReq2 (Parallel), req3 (Sequential/Write), req1 (Parallel/Read)
+    await scheduler.schedule([agentReq1, agentReq2, req3, req1], signal);
+
+    // Wave 1: agent-1, agent-2 (parallel)
+    expect(executionLog.slice(0, 2)).toContain('start-agent-1');
+    expect(executionLog.slice(0, 2)).toContain('start-agent-2');
+
+    // Both agents must end before anything else starts
+    const endAgent1 = executionLog.indexOf('end-agent-1');
+    const endAgent2 = executionLog.indexOf('end-agent-2');
+    const wave1End = Math.max(endAgent1, endAgent2);
+
+    // Wave 2: call-3 (sequential/write)
+    const start3 = executionLog.indexOf('start-call-3');
+    const end3 = executionLog.indexOf('end-call-3');
+    expect(start3).toBeGreaterThan(wave1End);
+    expect(end3).toBeGreaterThan(start3);
+
+    // Wave 3: call-1 (parallelizable/read)
+    const start1 = executionLog.indexOf('start-call-1');
+    expect(start1).toBeGreaterThan(end3);
+  });
+
+  it('should execute non-read-only tools in parallel if wait_for_previous is false', async () => {
+    const executionLog: string[] = [];
+    mockExecutor.execute.mockImplementation(async ({ call }) => {
+      const id = call.request.callId;
+      executionLog.push(`start-${id}`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      executionLog.push(`end-${id}`);
+      return {
+        status: 'success',
+        response: { callId: id, responseParts: [] },
+      } as unknown as SuccessfulToolCall;
+    });
+
+    const w1 = { ...req3, callId: 'w1', args: { wait_for_previous: false } };
+    const w2 = { ...req3, callId: 'w2', args: { wait_for_previous: false } };
+
+    await scheduler.schedule([w1, w2], signal);
+
+    expect(executionLog.slice(0, 2)).toContain('start-w1');
+    expect(executionLog.slice(0, 2)).toContain('start-w2');
+  });
+
+  it('should execute read-only tools sequentially if wait_for_previous is true', async () => {
+    const executionLog: string[] = [];
+    mockExecutor.execute.mockImplementation(async ({ call }) => {
+      const id = call.request.callId;
+      executionLog.push(`start-${id}`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      executionLog.push(`end-${id}`);
+      return {
+        status: 'success',
+        response: { callId: id, responseParts: [] },
+      } as unknown as SuccessfulToolCall;
+    });
+
+    const r1 = { ...req1, callId: 'r1', args: { wait_for_previous: false } };
+    const r2 = { ...req1, callId: 'r2', args: { wait_for_previous: true } };
+
+    await scheduler.schedule([r1, r2], signal);
+
+    expect(executionLog[0]).toBe('start-r1');
+    expect(executionLog[1]).toBe('end-r1');
+    expect(executionLog[2]).toBe('start-r2');
+    expect(executionLog[3]).toBe('end-r2');
+  });
+
+  it('should execute UPDATE_TOPIC_TOOL_NAME sequentially even without wait_for_previous', async () => {
+    const executionLog: string[] = [];
+    mockExecutor.execute.mockImplementation(async ({ call }) => {
+      const id = call.request.callId;
+      executionLog.push(`start-${id}`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      executionLog.push(`end-${id}`);
+      return {
+        status: 'success',
+        response: { callId: id, responseParts: [] },
+      } as unknown as SuccessfulToolCall;
+    });
+
+    const topicReq: ToolCallRequestInfo = {
+      callId: 'call-topic',
+      name: UPDATE_TOPIC_TOOL_NAME,
+      args: { title: 'New Topic' },
+      isClientInitiated: false,
+      prompt_id: 'p1',
+      schedulerId: ROOT_SCHEDULER_ID,
+    };
+
+    await scheduler.schedule([req1, topicReq, req2], signal);
+
+    expect(executionLog[0]).toBe('start-call-topic');
+    expect(executionLog[1]).toBe('end-call-topic');
+    expect(executionLog.slice(2, 4)).toContain('start-call-1');
+    expect(executionLog.slice(2, 4)).toContain('start-call-2');
+  });
+
+  it.each(Array.from(EDIT_TOOL_NAMES))(
+    'should execute %s sequentially even without wait_for_previous',
+    async (toolName) => {
+      const executionLog: string[] = [];
+      mockExecutor.execute.mockImplementation(async ({ call }) => {
+        const id = call.request.callId;
+        executionLog.push(`start-${id}`);
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        executionLog.push(`end-${id}`);
+        return {
+          status: 'success',
+          response: { callId: id, responseParts: [] },
+        } as unknown as SuccessfulToolCall;
+      });
+
+      const e1: ToolCallRequestInfo = {
+        callId: 'e1',
+        name: toolName,
+        args: { path: 'a.txt', wait_for_previous: false },
+        isClientInitiated: false,
+        prompt_id: 'p1',
+        schedulerId: ROOT_SCHEDULER_ID,
+      };
+      const e2: ToolCallRequestInfo = {
+        ...e1,
+        callId: 'e2',
+      };
+
+      await scheduler.schedule([e1, e2], signal);
+
+      // Even though wait_for_previous is false, EDIT_TOOL_NAMES enforces sequential execution
+      expect(executionLog).toEqual([
+        'start-e1',
+        'end-e1',
+        'start-e2',
+        'end-e2',
+      ]);
+    },
+  );
+
+  describe('Tool call groups', () => {
+    const topicReq: ToolCallRequestInfo = {
+      callId: 'call-topic',
+      name: UPDATE_TOPIC_TOOL_NAME,
+      args: { title: 'New Topic' },
+      isClientInitiated: false,
+      prompt_id: 'p1',
+      schedulerId: ROOT_SCHEDULER_ID,
+    };
+    const agentReq3: ToolCallRequestInfo = { ...agentReq1, callId: 'agent-3' };
+    const agentReq4: ToolCallRequestInfo = { ...agentReq2, callId: 'agent-4' };
+
+    // Schedules the requests and returns the group ID the scheduler gave to
+    // each call, in the order the calls were handed to the state manager.
+    const scheduleAndGetGroupIds = async (
+      requests: ToolCallRequestInfo[],
+    ): Promise<Array<[string, string | undefined]>> => {
+      mockExecutor.execute.mockImplementation(
+        async ({ call }) =>
+          ({
+            status: 'success',
+            response: { callId: call.request.callId, responseParts: [] },
+          }) as unknown as SuccessfulToolCall,
+      );
+
+      await scheduler.schedule(requests, signal);
+
+      return mockStateManager.enqueue.mock.calls[0][0].map(
+        (call): [string, string | undefined] => [
+          call.request.callId,
+          call.request.groupId,
+        ],
+      );
+    };
+
+    it('gives contiguous agent calls the ID of the first call in the run', async () => {
+      expect(
+        await scheduleAndGetGroupIds([agentReq1, agentReq2, agentReq3]),
+      ).toEqual([
+        ['agent-1', 'agent-1'],
+        ['agent-2', 'agent-1'],
+        ['agent-3', 'agent-1'],
+      ]);
+    });
+
+    it('does not group a lone agent call', async () => {
+      expect(await scheduleAndGetGroupIds([agentReq1, req1])).toEqual([
+        ['agent-1', undefined],
+        ['call-1', undefined],
+      ]);
+    });
+
+    it('starts a new group after a call that is not an agent', async () => {
+      expect(
+        await scheduleAndGetGroupIds([
+          agentReq1,
+          agentReq2,
+          req1,
+          agentReq3,
+          agentReq4,
+        ]),
+      ).toEqual([
+        ['agent-1', 'agent-1'],
+        ['agent-2', 'agent-1'],
+        ['call-1', undefined],
+        ['agent-3', 'agent-3'],
+        ['agent-4', 'agent-3'],
+      ]);
+    });
+
+    it('does not group agent calls that are separated by another call', async () => {
+      expect(
+        await scheduleAndGetGroupIds([agentReq1, req1, agentReq2]),
+      ).toEqual([
+        ['agent-1', undefined],
+        ['call-1', undefined],
+        ['agent-2', undefined],
+      ]);
+    });
+
+    it('does not group agent calls that are separated by a tool that is not registered', async () => {
+      const unknownReq: ToolCallRequestInfo = {
+        ...req1,
+        callId: 'call-unknown',
+        name: 'unknown-tool',
+      };
+
+      expect(
+        await scheduleAndGetGroupIds([agentReq1, unknownReq, agentReq2]),
+      ).toEqual([
+        ['agent-1', undefined],
+        ['call-unknown', undefined],
+        ['agent-2', undefined],
+      ]);
+    });
+
+    it('groups calls in the order they are queued, after topic updates move to the front', async () => {
+      expect(
+        await scheduleAndGetGroupIds([agentReq1, topicReq, agentReq2]),
+      ).toEqual([
+        ['call-topic', undefined],
+        ['agent-1', 'agent-1'],
+        ['agent-2', 'agent-1'],
+      ]);
+    });
   });
 });
